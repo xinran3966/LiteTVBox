@@ -5,34 +5,28 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
 jobs:
   build-ipa:
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select iPadOS 15 Compatible Xcode
-        run: |
-          ls -d /Applications/Xcode*.app || true
-          for x in /Applications/Xcode_15.4.app /Applications/Xcode_15.3.app /Applications/Xcode_16.2.app /Applications/Xcode_16.1.app /Applications/Xcode_16.0.app; do
-            if [ -d "$x" ]; then
-              echo "Switching to $x"
-              sudo xcode-select -s "$x/Contents/Developer"
-              break
-            fi
-          done
-          xcodebuild -version
-
       - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install xcodegen
 
-      - name: Generate, Build & Package iPadOS 15 Compatible IPA
+      - name: Build & Package IPA
         run: |
           if [ -f "StarScreen_Pro_iPad/project.yml" ]; then
             cd StarScreen_Pro_iPad
           fi
-          python3 -c 'p="Sources/Resources/Info.plist"; s=open(p).read().replace("<key>UIColorName</key>\n\t\t<string></string>",""); open(p,"w").write(s)' || true
           xcodegen generate
           xcodebuild \
             -project StarScreenPro.xcodeproj \
@@ -42,20 +36,18 @@ jobs:
             -derivedDataPath build \
             IPHONEOS_DEPLOYMENT_TARGET=15.0 \
             ENABLE_DEBUG_DYLIB=NO \
-            OTHER_LDFLAGS="-Wl,-weak_framework,SwiftUICore" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build
-          otool -L build/Build/Products/Release-iphoneos/StarScreenPro.app/StarScreenPro
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/StarScreenPro.app Payload/
-          zip -qry "$GITHUB_WORKSPACE/StarScreen_Pro_iPad_v1.0.2_iPadOS15.ipa" Payload
-          ls -lh "$GITHUB_WORKSPACE/StarScreen_Pro_iPad_v1.0.2_iPadOS15.ipa"
+          zip -qry "$GITHUB_WORKSPACE/StarScreen_Pro_iPad_v1.0.4.ipa" Payload
+          ls -lh "$GITHUB_WORKSPACE/StarScreen_Pro_iPad_v1.0.4.ipa"
 
       - name: Upload IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: StarScreen_Pro_iPad_v1.0.2_iPadOS15_IPA
-          path: StarScreen_Pro_iPad_v1.0.2_iPadOS15.ipa
+          name: StarScreen_Pro_iPad_v1.0.4_IPA
+          path: StarScreen_Pro_iPad_v1.0.4.ipa
           retention-days: 30
