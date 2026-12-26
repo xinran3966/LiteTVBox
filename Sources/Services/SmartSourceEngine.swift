@@ -6,9 +6,9 @@ final class SmartSourceEngine {
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 15
+        cfg.timeoutIntervalForResource = 16
         cfg.httpAdditionalHeaders = [
-            "User-Agent": "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"
+            "User-Agent": "okhttp/3.15"
         ]
         return URLSession(configuration: cfg)
     }()
@@ -23,7 +23,7 @@ final class SmartSourceEngine {
         CategoryItem(id: "short", name: "短剧")
     ]
 
-    // MARK: - Smart Import (Single Repo / Multi Repo / CMS URL / M3U / Multi-line TXT)
+    // MARK: - Smart Import (Single Repo / Multi Repo / Multi-line Repo List / CMS JSON & XML / M3U / TXT)
 
     func smartImport(input: String) async -> (sources: [SourceConfig], message: String) {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -31,7 +31,7 @@ final class SmartSourceEngine {
             return ([], "请输入单仓/多仓链接、CMS 接口或 M3U 文本")
         }
 
-        // Direct single URL
+        // Single URL input (including LAN http://192.168.x.x:19978/raw)
         if !trimmed.contains("\n"), let url = URL(string: trimmed), (url.scheme == "http" || url.scheme == "https") {
             let lower = trimmed.lowercased()
             if lower.contains("provide/vod") {
@@ -46,109 +46,167 @@ final class SmartSourceEngine {
             if let text = await fetchText(urlString: trimmed) {
                 let parsed = await parseRepoOrText(text: text, originUrl: trimmed, depth: 0)
                 if !parsed.isEmpty {
-                    return (parsed, "智能解析成功，共识别 \(parsed.count) 个可用片源/直播源")
+                    let vodCnt = parsed.filter { $0.type == .cmsJson }.count
+                    let liveCnt = parsed.count - vodCnt
+                    return (parsed, "智能解析成功：提取到 \(vodCnt) 个点播源、\(liveCnt) 个直播源")
                 }
             }
-            // Fallback: treat as direct CMS or TXT
-            let sc = SourceConfig(name: url.host ?? "自定义源", api: trimmed, type: lower.hasSuffix(".txt") ? .liveTxt : .cmsJson)
-            return ([sc], "已添加链接源：\(sc.name)")
+            return ([], "已拉取链接内容，但未从中解析到 iPad 原生支持的 HTTP 点播/直播源（注：纯安卓 JAR 爬虫源需在家通过电视盒子共享播放）")
         }
 
         let parsed = await parseRepoOrText(text: trimmed, originUrl: nil, depth: 0)
         if parsed.isEmpty {
-            return ([], "未识别到有效片源，请检查链接或 JSON 格式")
+            return ([], "未识别到可用 HTTP 点播/直播源，请检查链接是否有效或是否全为安卓专用 JAR 源")
         }
-        return (parsed, "智能导入完成，共识别 \(parsed.count) 个片源/直播源")
+        let vodCnt = parsed.filter { $0.type == .cmsJson }.count
+        let liveCnt = parsed.count - vodCnt
+        return (parsed, "智能导入完成：提取到 \(vodCnt) 个点播源、\(liveCnt) 个直播源")
     }
 
     private func parseRepoOrText(text: String, originUrl: String?, depth: Int) async -> [SourceConfig] {
-        let clean = stripJsonComments(text).trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean.hasPrefix("#EXTM3U") {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("#EXTM3U") {
             if let origin = originUrl {
                 return [SourceConfig(name: URL(string: origin)?.host ?? "M3U直播", api: origin, type: .liveM3u)]
             }
             return []
         }
 
-        if let data = clean.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        // Try extracting JSON object even if TVBox config has leading comments/garbage before '{'
+        if let jsonObj = extractJsonObject(from: trimmed) {
             var results: [SourceConfig] = []
 
             // Multi-repo: storeHouse / urls
             if depth < 2 {
                 var subUrls: [String] = []
-                if let storeHouse = obj["storeHouse"] as? [[String: Any]] {
+                if let storeHouse = jsonObj["storeHouse"] as? [[String: Any]] {
                     for item in storeHouse {
                         if let u = item["sourceUrl"] as? String, u.hasPrefix("http") {
-                            subUrls.append(u)
+                            subUrls.append(u.trimmingCharacters(in: .whitespacesAndNewlines))
                         }
                     }
                 }
-                if let urls = obj["urls"] as? [[String: Any]] {
+                if let urls = jsonObj["urls"] as? [[String: Any]] {
                     for item in urls {
                         if let u = item["url"] as? String, u.hasPrefix("http") {
-                            subUrls.append(u)
+                            subUrls.append(u.trimmingCharacters(in: .whitespacesAndNewlines))
                         }
                     }
                 }
-                for sub in subUrls.prefix(5) {
-                    if let subText = await fetchText(urlString: sub) {
-                        let subSources = await parseRepoOrText(text: subText, originUrl: sub, depth: depth + 1)
-                        results.append(contentsOf: subSources)
-                    }
+                if !subUrls.isEmpty {
+                    let subParsed = await fetchAndParseSubRepos(urls: Array(subUrls.prefix(8)), depth: depth + 1)
+                    results.append(contentsOf: subParsed)
                 }
             }
 
             // Single-repo: sites
-            if let sites = obj["sites"] as? [[String: Any]] {
+            if let sites = jsonObj["sites"] as? [[String: Any]] {
                 for s in sites {
                     let api = (s["api"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     let name = (s["name"] as? String ?? s["key"] as? String ?? "未命名源").trimmingCharacters(in: .whitespacesAndNewlines)
                     let typeVal = s["type"] as? Int ?? 1
-                    // Native iOS supports HTTP CMS JSON/XML APIs (type 0 or 1, http/https URLs)
-                    if api.hasPrefix("http://") || api.hasPrefix("https://"), (typeVal == 0 || typeVal == 1) {
+                    // Accept HTTP CMS JSON/XML APIs (type 0 or 1, http/https URLs)
+                    if (api.hasPrefix("http://") || api.hasPrefix("https://")), (typeVal == 0 || typeVal == 1) {
                         results.append(SourceConfig(name: name, api: api, type: .cmsJson))
                     }
                 }
             }
 
             // Single-repo: lives
-            if let lives = obj["lives"] as? [[String: Any]] {
+            if let lives = jsonObj["lives"] as? [[String: Any]] {
                 for l in lives {
                     let name = (l["name"] as? String ?? "电视直播").trimmingCharacters(in: .whitespacesAndNewlines)
                     if let u = l["url"] as? String, u.hasPrefix("http") {
                         let t: SourceType = u.lowercased().contains(".m3u") ? .liveM3u : .liveTxt
-                        results.append(SourceConfig(name: name, api: u, type: t))
+                        results.append(SourceConfig(name: name, api: u.trimmingCharacters(in: .whitespacesAndNewlines), type: t))
                     }
                 }
             }
-            return deduplicateSources(results)
+
+            if !results.isEmpty {
+                return deduplicateSources(results)
+            }
         }
 
-        // Multi-line text: "名称,https://..." or plain URLs
-        var lineSources: [SourceConfig] = []
-        for rawLine in text.components(separatedBy: .newlines) {
+        // Check if this is a plain TXT live channel list ("CCTV1,http://..." with ",#genre#")
+        if trimmed.contains(",#genre#"), let origin = originUrl {
+            return [SourceConfig(name: URL(string: origin)?.host ?? "TXT直播", api: origin, type: .liveTxt)]
+        }
+
+        // Multi-line text: could contain direct CMS APIs, M3U links, OR single/multi-repo URLs!
+        var directSources: [SourceConfig] = []
+        var repoCandidates: [(name: String, url: String)] = []
+
+        for rawLine in trimmed.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
+
+            var itemName = ""
+            var itemUrl = ""
             if line.contains(",http") {
                 let parts = line.components(separatedBy: ",")
                 if parts.count >= 2 {
-                    let name = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                    let urlStr = parts[1...].joined(separator: ",").trimmingCharacters(in: .whitespacesAndNewlines)
-                    if urlStr.hasPrefix("http") {
-                        let lower = urlStr.lowercased()
-                        let t: SourceType = lower.contains(".m3u") ? .liveM3u : (lower.contains(".txt") ? .liveTxt : .cmsJson)
-                        lineSources.append(SourceConfig(name: name.isEmpty ? "自定义源" : name, api: urlStr, type: t))
-                    }
+                    itemName = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                    itemUrl = parts[1...].joined(separator: ",").trimmingCharacters(in: .whitespacesAndNewlines)
                 }
-            } else if line.hasPrefix("http://") || line.hasPrefix("https://") {
-                let host = URL(string: line)?.host ?? "自定义源"
-                let lower = line.lowercased()
-                let t: SourceType = lower.contains(".m3u") ? .liveM3u : (lower.contains(".txt") ? .liveTxt : .cmsJson)
-                lineSources.append(SourceConfig(name: host, api: line, type: t))
+            } else if let range = line.range(of: "https?://[^\\s\"'<>]+", options: .regularExpression) {
+                itemUrl = String(line[range])
+                itemName = URL(string: itemUrl)?.host ?? "自定义源"
+            }
+
+            guard itemUrl.hasPrefix("http://") || itemUrl.hasPrefix("https://") else { continue }
+            let lower = itemUrl.lowercased()
+            if lower.contains("provide/vod") || lower.contains("api.php") {
+                directSources.append(SourceConfig(name: itemName.isEmpty ? (URL(string: itemUrl)?.host ?? "点播源") : itemName, api: itemUrl, type: .cmsJson))
+            } else if lower.hasSuffix(".m3u") || lower.hasSuffix(".m3u8") {
+                directSources.append(SourceConfig(name: itemName.isEmpty ? "M3U直播" : itemName, api: itemUrl, type: .liveM3u))
+            } else if depth < 2 {
+                // Likely a single-repo or multi-repo JSON URL or live TXT URL -> inspect it!
+                repoCandidates.append((name: itemName, url: itemUrl))
             }
         }
-        return deduplicateSources(lineSources)
+
+        if !repoCandidates.isEmpty && depth < 2 {
+            let urlsToInspect = Array(repoCandidates.prefix(12)).map { $0.url }
+            let expanded = await fetchAndParseSubRepos(urls: urlsToInspect, depth: depth + 1)
+            directSources.append(contentsOf: expanded)
+        }
+
+        return deduplicateSources(directSources)
+    }
+
+    private func fetchAndParseSubRepos(urls: [String], depth: Int) async -> [SourceConfig] {
+        var collected: [SourceConfig] = []
+        await withTaskGroup(of: [SourceConfig].self) { group in
+            for u in urls {
+                group.addTask {
+                    guard let text = await self.fetchText(urlString: u) else { return [] }
+                    return await self.parseRepoOrText(text: text, originUrl: u, depth: depth)
+                }
+            }
+            for await batch in group {
+                collected.append(contentsOf: batch)
+            }
+        }
+        return deduplicateSources(collected)
+    }
+
+    private func extractJsonObject(from raw: String) -> [String: Any]? {
+        let stripped = stripJsonComments(raw)
+        if let data = stripped.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+        // Fallback: slice from first '{' to last '}' (handles TVBox image-header disguised JSONs)
+        guard let firstBrace = stripped.firstIndex(of: "{"),
+              let lastBrace = stripped.lastIndex(of: "}"),
+              firstBrace < lastBrace else { return nil }
+        let sliced = String(stripped[firstBrace...lastBrace])
+        if let data = sliced.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+        return nil
     }
 
     private func deduplicateSources(_ list: [SourceConfig]) -> [SourceConfig] {
@@ -173,10 +231,10 @@ final class SmartSourceEngine {
         return filtered.joined(separator: "\n")
     }
 
-    // MARK: - VOD Home & Concurrent Multi-Source Search
+    // MARK: - VOD Home & Concurrent Multi-Source Search (JSON + XML CMS)
 
     func loadVodHome(sources: [SourceConfig], categoryId: String) async -> [VodItem] {
-        let cmsSources = sources.filter { $0.enabled && $0.type == .cmsJson }.prefix(6)
+        let cmsSources = sources.filter { $0.enabled && $0.type == .cmsJson }.prefix(8)
         guard !cmsSources.isEmpty else { return [] }
 
         var allItems: [VodItem] = []
@@ -207,7 +265,7 @@ final class SmartSourceEngine {
     func searchVod(sources: [SourceConfig], keyword: String) async -> [VodItem] {
         let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !kw.isEmpty else { return [] }
-        let cmsSources = sources.filter { $0.enabled && $0.type == .cmsJson }.prefix(12)
+        let cmsSources = sources.filter { $0.enabled && $0.type == .cmsJson }.prefix(14)
         guard !cmsSources.isEmpty else { return [] }
 
         var allItems: [VodItem] = []
@@ -239,14 +297,9 @@ final class SmartSourceEngine {
         guard !vod.sourceApi.isEmpty, !vod.id.isEmpty else { return vod }
         let sep = vod.sourceApi.contains("?") ? "&" : "?"
         let urlStr = "\(vod.sourceApi)\(sep)ac=detail&ids=\(vod.id)"
-        guard let text = await fetchText(urlString: urlStr),
-              let data = text.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["list"] as? [[String: Any]],
-              let first = list.first else {
-            return vod
-        }
-        return parseCmsVodDict(first, sourceName: vod.sourceName, sourceApi: vod.sourceApi) ?? vod
+        guard let text = await fetchText(urlString: urlStr) else { return vod }
+        let parsed = parseCmsResponse(text: text, sourceName: vod.sourceName, sourceApi: vod.sourceApi)
+        return parsed.first ?? vod
     }
 
     private func fetchCmsList(source: SourceConfig, keyword: String?, page: Int) async -> [VodItem] {
@@ -255,13 +308,95 @@ final class SmartSourceEngine {
         if let kw = keyword, let enc = kw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
             urlStr += "&wd=\(enc)"
         }
-        guard let text = await fetchText(urlString: urlStr),
-              let data = text.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["list"] as? [[String: Any]] else {
-            return []
+        if let text = await fetchText(urlString: urlStr) {
+            let items = parseCmsResponse(text: text, sourceName: source.name, sourceApi: source.api)
+            if !items.isEmpty { return items }
         }
-        return list.compactMap { parseCmsVodDict($0, sourceName: source.name, sourceApi: source.api) }
+        // Fallback to ac=list for CMS servers that disable ac=detail listing
+        var listUrl = "\(source.api)\(sep)ac=list&pg=\(page)"
+        if let kw = keyword, let enc = kw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            listUrl += "&wd=\(enc)"
+        }
+        if let text = await fetchText(urlString: listUrl) {
+            return parseCmsResponse(text: text, sourceName: source.name, sourceApi: source.api)
+        }
+        return []
+    }
+
+    private func parseCmsResponse(text: String, sourceName: String, sourceApi: String) -> [VodItem] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+            if let data = trimmed.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let list = json["list"] as? [[String: Any]] {
+                return list.compactMap { parseCmsVodDict($0, sourceName: sourceName, sourceApi: sourceApi) }
+            }
+        }
+        // XML CMS fallback (<video>...</video>)
+        if trimmed.contains("<video>") {
+            return parseXmlCmsVideos(xml: trimmed, sourceName: sourceName, sourceApi: sourceApi)
+        }
+        return []
+    }
+
+    private func parseXmlCmsVideos(xml: String, sourceName: String, sourceApi: String) -> [VodItem] {
+        var results: [VodItem] = []
+        let blocks = xml.components(separatedBy: "<video>")
+        for block in blocks.dropFirst() {
+            guard let endIdx = block.range(of: "</video>") else { continue }
+            let body = String(block[..<endIdx.lowerBound])
+            let id = extractXmlTag("id", from: body)
+            let name = extractXmlTag("name", from: body)
+            guard !name.isEmpty else { continue }
+            let pic = extractXmlTag("pic", from: body)
+            let note = extractXmlTag("note", from: body)
+            let typeName = extractXmlTag("type", from: body)
+            let desc = stripHtmlTags(extractXmlTag("des", from: body))
+
+            var lines: [PlayLine] = []
+            let ddParts = body.components(separatedBy: "<dd")
+            for (idx, dd) in ddParts.dropFirst().enumerated() {
+                guard let gt = dd.firstIndex(of: ">"), let endDd = dd.range(of: "</dd>") else { continue }
+                let attrPart = String(dd[..<gt])
+                var flagName = "线路\(idx + 1)"
+                if let fRange = attrPart.range(of: "flag=\""),
+                   let fEnd = attrPart[fRange.upperBound...].firstIndex(of: "\"") {
+                    flagName = String(attrPart[fRange.upperBound..<fEnd])
+                }
+                let rawVal = cleanCdata(String(dd[dd.index(after: gt)..<endDd.lowerBound]))
+                let parsedLines = parsePlayLines(playFrom: flagName, playUrl: rawVal)
+                lines.append(contentsOf: parsedLines)
+            }
+
+            results.append(VodItem(
+                id: id.isEmpty ? UUID().uuidString : id,
+                title: name,
+                poster: pic,
+                remarks: note,
+                description: desc,
+                typeName: typeName,
+                sourceName: sourceName,
+                sourceApi: sourceApi,
+                isLive: false,
+                playLines: lines
+            ))
+        }
+        return results
+    }
+
+    private func extractXmlTag(_ tag: String, from xml: String) -> String {
+        guard let start = xml.range(of: "<\(tag)>"),
+              let end = xml.range(of: "</\(tag)>", range: start.upperBound..<xml.endIndex) else {
+            return ""
+        }
+        return cleanCdata(String(xml[start.upperBound..<end.lowerBound]))
+    }
+
+    private func cleanCdata(_ s: String) -> String {
+        var r = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if r.hasPrefix("<![CDATA[") { r = String(r.dropFirst(9)) }
+        if r.hasSuffix("]]>") { r = String(r.dropLast(3)) }
+        return r.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func parseCmsVodDict(_ d: [String: Any], sourceName: String, sourceApi: String) -> VodItem? {
@@ -326,7 +461,7 @@ final class SmartSourceEngine {
             }
         }
 
-        // Prioritize lines with direct HLS (.m3u8) / MP4 streams for native AVPlayer
+        // Prioritize direct HLS (.m3u8) / MP4 streams for native AVPlayer
         lines.sort { a, b in
             let aDirect = a.episodes.first?.url.lowercased().contains(".m3u8") == true || a.episodes.first?.url.lowercased().contains(".mp4") == true
             let bDirect = b.episodes.first?.url.lowercased().contains(".m3u8") == true || b.episodes.first?.url.lowercased().contains(".mp4") == true
@@ -410,7 +545,7 @@ final class SmartSourceEngine {
         if categoryId == "all" { return true }
         let t = vod.typeName.lowercased()
         switch categoryId {
-        case "movie": return t.contains("电影") || t.contains("片") && !t.contains("纪录")
+        case "movie": return t.contains("电影") || (t.contains("片") && !t.contains("纪录"))
         case "tv": return t.contains("剧") && !t.contains("短剧")
         case "variety": return t.contains("综艺")
         case "anime": return t.contains("动漫") || t.contains("动画")
