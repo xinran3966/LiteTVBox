@@ -119,7 +119,7 @@ struct VodLibraryView: View {
                         Image(systemName: isLiveMode ? "tv.slash" : "film.stack")
                             .font(.system(size: 46))
                             .foregroundColor(CinemaTheme.textSub)
-                        Text(statusMessage.isEmpty ? "当前片库为空，请先到「片源」页导入单仓/多仓链接，或从电视盒子同步" : statusMessage)
+                        Text(statusMessage.isEmpty ? "当前片库为空，请先到「片源配置」导入单仓/多仓链接，或从电视盒子同步" : statusMessage)
                             .foregroundColor(CinemaTheme.textSub)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 32)
@@ -157,6 +157,9 @@ struct VodLibraryView: View {
                 Task { await loadData() }
             }
         }
+        .onChange(of: store.sources.count) { _ in
+            Task { await loadData() }
+        }
     }
 
     private func loadData() async {
@@ -178,7 +181,7 @@ struct VodLibraryView: View {
             }
         }
         isLoading = false
-        statusMessage = items.isEmpty ? "暂无数据，请在「片源」导入多仓链接（外出也能独立看），或在家连接电视盒子" : ""
+        statusMessage = items.isEmpty ? "暂无数据：可点击下方直接拉取电视盒子片库，或在「片源配置」导入包含 HTTP CMS/M3U 的多仓链接" : ""
     }
 
     private func performSearch() async {
@@ -199,6 +202,6 @@ struct VodLibraryView: View {
         statusMessage = "正在连接电视盒子 \(store.tvBoxIp):\(store.tvBoxPort)..."
         items = await LanInterconnectService.shared.fetchTvHomeLibrary(ip: store.tvBoxIp, port: store.tvBoxPort, isLive: isLiveMode, cat: selectedCatId)
         isLoading = false
-        statusMessage = items.isEmpty ? "未能连接到电视盒子 (\(store.tvBoxIp))，请检查 IP 或直接导入本地片源" : ""
+        statusMessage = items.isEmpty ? "未能连接到电视盒子 (\(store.tvBoxIp))，请确认盒子已打开星幕影院 Pro" : ""
     }
 }
