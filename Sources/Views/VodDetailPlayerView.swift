@@ -40,6 +40,11 @@ struct VodDetailPlayerView: View {
     @State private var playbackRate: Float = 1.0
     @State private var toastMsg: String? = nil
     @State private var progressTimer: Timer? = nil
+    @State private var showSkipSheet: Bool = false
+    @State private var customIntroInput: String = ""
+    @State private var customOutroInput: String = ""
+    @State private var outroTriggered: Bool = false
+    @State private var tickCount: Int = 0
 
     private let rates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -125,6 +130,19 @@ struct VodDetailPlayerView: View {
                             .padding(.vertical, 6)
                             .background(CinemaTheme.cardBg)
                             .cornerRadius(8)
+                    }
+
+                    if !fullVod.isLive {
+                        Button(action: { showSkipSheet = true }) {
+                            Label(skipButtonTitle, systemImage: "forward.frame.fill")
+                                .font(.caption.bold())
+                                .foregroundColor(CinemaTheme.accentGold)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(CinemaTheme.cardBg)
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(CinemaTheme.accentGold.opacity(0.6), lineWidth: 1))
+                                .cornerRadius(8)
+                        }
                     }
 
                     Spacer()
@@ -240,6 +258,9 @@ struct VodDetailPlayerView: View {
                 }
             }
         }
+        .sheet(isPresented: $showSkipSheet) {
+            skipIntroOutroSheet
+        }
         .onAppear {
             configureAudioSession()
             Task { await loadDetailAndPlay() }
@@ -295,13 +316,19 @@ struct VodDetailPlayerView: View {
     }
 
     private func startCurrentEpisode(resumeMs: Int64) {
+        outroTriggered = false
         let eps = currentEpisodes
         guard episodeIndex >= 0, episodeIndex < eps.count,
               let url = URL(string: eps[episodeIndex].url) else { return }
         let item = AVPlayerItem(url: url)
         player.replaceCurrentItem(with: item)
-        if resumeMs > 3000 {
-            let cm = CMTime(value: resumeMs, timescale: 1000)
+        var effectiveMs = resumeMs
+        if !fullVod.isLive && effectiveMs == 0 && store.skipIntroSec > 0 {
+            effectiveMs = Int64(store.skipIntroSec) * 1000
+            showToast("⏭ 已自动跳过片头 \(store.skipIntroSec) 秒")
+        }
+        if effectiveMs > 3000 {
+            let cm = CMTime(value: effectiveMs, timescale: 1000)
             player.seek(to: cm)
         }
         player.play()
@@ -321,10 +348,182 @@ struct VodDetailPlayerView: View {
 
     private func startHistoryTimer() {
         progressTimer?.invalidate()
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { _ in
+        progressTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
             Task { @MainActor in
-                saveCurrentProgress()
+                tickCount += 1
+                if tickCount % 5 == 0 {
+                    saveCurrentProgress()
+                }
+                checkOutroAutoSkip()
             }
+        }
+    }
+
+    @MainActor
+    private func checkOutroAutoSkip() {
+        guard !fullVod.isLive, !outroTriggered, store.skipOutroSec > 0 else { return }
+        let curSec = CMTimeGetSeconds(player.currentTime())
+        let durSec = CMTimeGetSeconds(player.currentItem?.duration ?? .zero)
+        guard curSec.isFinite, durSec.isFinite, durSec > 120, curSec > 30 else { return }
+        if (durSec - curSec) <= Double(store.skipOutroSec) {
+            if episodeIndex + 1 < currentEpisodes.count {
+                outroTriggered = true
+                showToast("⏭ 已跳过片尾 (\(store.skipOutroSec)秒)，自动播放下一集")
+                playRelativeEpisode(1)
+            }
+        }
+    }
+
+    private var skipButtonTitle: String {
+        if store.skipIntroSec <= 0 && store.skipOutroSec <= 0 { return "片头/尾:关" }
+        if store.skipIntroSec > 0 && store.skipOutroSec > 0 { return "头\(store.skipIntroSec)s/尾\(store.skipOutroSec)s" }
+        if store.skipIntroSec > 0 { return "片头:\(store.skipIntroSec)s" }
+        return "片尾:\(store.skipOutroSec)s"
+    }
+
+    private var skipIntroOutroSheet: some View {
+        ZStack {
+            CinemaTheme.backgroundGradient.ignoresSafeArea()
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("⏭ 片头 / 片尾自定义跳过列表（永久保存）")
+                        .font(.headline)
+                        .foregroundColor(CinemaTheme.accentGold)
+                    Spacer()
+                    Button("完成") { showSkipSheet = false }
+                        .font(.subheadline.bold())
+                        .foregroundColor(CinemaTheme.accentCyan)
+                }
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        // Intro Section
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("▶ 跳过片头时长（当前：\(store.skipIntroSec == 0 ? "关闭" : "\(store.skipIntroSec)秒")）")
+                                    .font(.subheadline.bold())
+                                    .foregroundColor(.white)
+                                Spacer()
+                                Button("设当前进度为片头") {
+                                    let s = Int(CMTimeGetSeconds(player.currentTime()))
+                                    if s > 0 && s < 1800 { store.addSkipIntroPreset(s) }
+                                }
+                                .font(.caption.bold())
+                                .foregroundColor(CinemaTheme.accentCyan)
+                            }
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
+                                ForEach(store.skipIntroPresets, id: \.self) { sec in
+                                    HStack(spacing: 4) {
+                                        Button(action: { store.setSkipIntro(sec) }) {
+                                            Text(sec == 0 ? "关闭(0s)" : "\(sec)秒")
+                                                .font(.caption.bold())
+                                                .foregroundColor(store.skipIntroSec == sec ? .black : .white)
+                                        }
+                                        if sec > 0 {
+                                            Button(action: { store.removeSkipIntroPreset(sec) }) {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .font(.caption2)
+                                                    .foregroundColor(store.skipIntroSec == sec ? .black.opacity(0.6) : CinemaTheme.textSub)
+                                            }
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(store.skipIntroSec == sec ? CinemaTheme.accentGold : CinemaTheme.cardBg)
+                                    .cornerRadius(9)
+                                }
+                            }
+                            HStack(spacing: 8) {
+                                TextField("输入自定义片头秒数（如 75）", text: $customIntroInput)
+                                    .keyboardType(.numberPad)
+                                    .foregroundColor(.white)
+                                    .padding(8)
+                                    .background(CinemaTheme.bgTop)
+                                    .cornerRadius(8)
+                                Button("+ 添加并启用") {
+                                    if let v = Int(customIntroInput.trimmingCharacters(in: .whitespaces)), v > 0 {
+                                        store.addSkipIntroPreset(v)
+                                        customIntroInput = ""
+                                    }
+                                }
+                                .font(.caption.bold())
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(CinemaTheme.activePillGradient)
+                                .cornerRadius(8)
+                            }
+                        }
+                        .padding(14)
+                        .background(CinemaTheme.cardBg)
+                        .cornerRadius(12)
+
+                        // Outro Section
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("⏭ 跳过片尾时长（当前：\(store.skipOutroSec == 0 ? "关闭" : "\(store.skipOutroSec)秒")）")
+                                    .font(.subheadline.bold())
+                                    .foregroundColor(.white)
+                                Spacer()
+                                Button("设剩余时长为片尾") {
+                                    let dur = CMTimeGetSeconds(player.currentItem?.duration ?? .zero)
+                                    let cur = CMTimeGetSeconds(player.currentTime())
+                                    let rem = Int(dur - cur)
+                                    if dur > 60 && rem > 0 && rem < 1800 { store.addSkipOutroPreset(rem) }
+                                }
+                                .font(.caption.bold())
+                                .foregroundColor(CinemaTheme.accentCyan)
+                            }
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 8)], spacing: 8) {
+                                ForEach(store.skipOutroPresets, id: \.self) { sec in
+                                    HStack(spacing: 4) {
+                                        Button(action: { store.setSkipOutro(sec) }) {
+                                            Text(sec == 0 ? "关闭(0s)" : "\(sec)秒")
+                                                .font(.caption.bold())
+                                                .foregroundColor(store.skipOutroSec == sec ? .black : .white)
+                                        }
+                                        if sec > 0 {
+                                            Button(action: { store.removeSkipOutroPreset(sec) }) {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .font(.caption2)
+                                                    .foregroundColor(store.skipOutroSec == sec ? .black.opacity(0.6) : CinemaTheme.textSub)
+                                            }
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(store.skipOutroSec == sec ? CinemaTheme.accentCyan : CinemaTheme.cardBg)
+                                    .cornerRadius(9)
+                                }
+                            }
+                            HStack(spacing: 8) {
+                                TextField("输入自定义片尾秒数（如 120）", text: $customOutroInput)
+                                    .keyboardType(.numberPad)
+                                    .foregroundColor(.white)
+                                    .padding(8)
+                                    .background(CinemaTheme.bgTop)
+                                    .cornerRadius(8)
+                                Button("+ 添加并启用") {
+                                    if let v = Int(customOutroInput.trimmingCharacters(in: .whitespaces)), v > 0 {
+                                        store.addSkipOutroPreset(v)
+                                        customOutroInput = ""
+                                    }
+                                }
+                                .font(.caption.bold())
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(CinemaTheme.activePillGradient)
+                                .cornerRadius(8)
+                            }
+                        }
+                        .padding(14)
+                        .background(CinemaTheme.cardBg)
+                        .cornerRadius(12)
+                    }
+                }
+            }
+            .padding(16)
         }
     }
 

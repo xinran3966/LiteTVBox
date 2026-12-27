@@ -33,8 +33,6 @@
 	</array>
 	<key>UILaunchScreen</key>
 	<dict>
-		<key>UIColorName</key>
-		<string></string>
 	</dict>
 	<key>UIRequiresFullScreen</key>
 	<false/>

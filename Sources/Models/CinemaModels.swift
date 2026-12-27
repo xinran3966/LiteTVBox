@@ -171,4 +171,8 @@ struct PermanentConfigSnapshot: Codable {
     var favorites: [VodItem]
     var tvBoxIp: String
     var tvBoxPort: Int
+    var skipIntroSec: Int?
+    var skipOutroSec: Int?
+    var skipIntroPresets: [Int]?
+    var skipOutroPresets: [Int]?
 }

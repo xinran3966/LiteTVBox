@@ -10,6 +10,10 @@ final class PersistenceStore: ObservableObject {
     @Published var favorites: [VodItem] = []
     @Published var tvBoxIp: String = "192.168.101.138"
     @Published var tvBoxPort: Int = 9978
+    @Published var skipIntroSec: Int = 0
+    @Published var skipOutroSec: Int = 0
+    @Published var skipIntroPresets: [Int] = [0, 30, 60, 90, 120, 150, 180]
+    @Published var skipOutroPresets: [Int] = [0, 30, 60, 90, 120, 150, 180]
 
     private let fileName = "starscreen_ipad_permanent_config.json"
 
@@ -32,6 +36,10 @@ final class PersistenceStore: ObservableObject {
             self.favorites = snap.favorites
             if !snap.tvBoxIp.isEmpty { self.tvBoxIp = snap.tvBoxIp }
             if snap.tvBoxPort > 0 { self.tvBoxPort = snap.tvBoxPort }
+            if let si = snap.skipIntroSec { self.skipIntroSec = max(0, si) }
+            if let so = snap.skipOutroSec { self.skipOutroSec = max(0, so) }
+            if let ip = snap.skipIntroPresets, !ip.isEmpty { self.skipIntroPresets = ip }
+            if let op = snap.skipOutroPresets, !op.isEmpty { self.skipOutroPresets = op }
         } catch {
             print("[PersistenceStore] load failed: \(error)")
         }
@@ -43,7 +51,11 @@ final class PersistenceStore: ObservableObject {
             history: history,
             favorites: favorites,
             tvBoxIp: tvBoxIp,
-            tvBoxPort: tvBoxPort
+            tvBoxPort: tvBoxPort,
+            skipIntroSec: skipIntroSec,
+            skipOutroSec: skipOutroSec,
+            skipIntroPresets: skipIntroPresets,
+            skipOutroPresets: skipOutroPresets
         )
         do {
             let data = try JSONEncoder().encode(snap)
@@ -114,6 +126,50 @@ final class PersistenceStore: ObservableObject {
 
     func clearHistory() {
         history.removeAll()
+        save()
+    }
+
+    func setSkipIntro(_ sec: Int) {
+        skipIntroSec = max(0, sec)
+        save()
+    }
+
+    func setSkipOutro(_ sec: Int) {
+        skipOutroSec = max(0, sec)
+        save()
+    }
+
+    func addSkipIntroPreset(_ sec: Int) {
+        guard sec > 0 && sec <= 3600 else { return }
+        if !skipIntroPresets.contains(sec) {
+            skipIntroPresets.append(sec)
+            skipIntroPresets.sort()
+        }
+        skipIntroSec = sec
+        save()
+    }
+
+    func removeSkipIntroPreset(_ sec: Int) {
+        guard sec > 0 else { return }
+        skipIntroPresets.removeAll { $0 == sec }
+        if skipIntroSec == sec { skipIntroSec = 0 }
+        save()
+    }
+
+    func addSkipOutroPreset(_ sec: Int) {
+        guard sec > 0 && sec <= 3600 else { return }
+        if !skipOutroPresets.contains(sec) {
+            skipOutroPresets.append(sec)
+            skipOutroPresets.sort()
+        }
+        skipOutroSec = sec
+        save()
+    }
+
+    func removeSkipOutroPreset(_ sec: Int) {
+        guard sec > 0 else { return }
+        skipOutroPresets.removeAll { $0 == sec }
+        if skipOutroSec == sec { skipOutroSec = 0 }
         save()
     }
 }
